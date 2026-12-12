@@ -4,6 +4,8 @@
 
 ## 选择版本
 
+从 [最新 Release](https://github.com/xxoo/poe2-zhtw/releases/latest) 下载与你的系统对应的 ZIP。需要自行编译时，再单独下载 **Source code**（ZIP 或 tar.gz）。`SHA256SUMS.txt` 列出了两个平台 ZIP 的 SHA-256 校验值。
+
 | 系统 | 压缩包后缀 | 双击启动 |
 | --- | --- | --- |
 | Windows x64 | `windows-x64.zip` | `繁中补丁.cmd` |
@@ -91,3 +93,9 @@ cargo test --release --locked steam_copy_roundtrip -- --ignored
 ```
 
 将相应程序和启动文件放在同一目录即可使用双击菜单。
+
+## 发布新版本
+
+更新并提交 `Cargo.toml`、`Cargo.lock` 和本文标题中的版本号，再推送形如 `v0.5.3` 的标签。标签去掉 `v` 后必须与 `Cargo.toml` 中的版本号一致。
+
+[Release 工作流](https://github.com/xxoo/poe2-zhtw/actions/workflows/release.yml) 在 Windows x64 和 macOS ARM64 上分别测试、编译和打包，跳过依赖本地游戏资源的测试。两边都成功后才发布两个二进制 ZIP 和校验文件。GitHub 根据标签单独提供源码包。
