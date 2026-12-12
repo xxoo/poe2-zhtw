@@ -1,0 +1,279 @@
+mod bundle;
+mod index;
+mod patch;
+#[cfg(test)]
+mod roundtrip;
+mod storage;
+
+use anyhow::{Context, Result, bail, ensure};
+use bundle::Bundle;
+use index::{CLIENT, FONT, ICONS, Index, LANGUAGES, Resource, UI};
+use patch::State;
+use std::{
+    env,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use storage::{Backup, Change, LockedIndex, digest, read};
+
+const REMINDER: &str = "请先完全退出游戏。Steam 更新或验证游戏文件期间，请勿使用本工具。";
+const TIP: &str = "安装后请在「选项」>「游戏」>「语言」中选择「繁體中文」。聊天列表中的「繁體中文」仍对应日语频道。";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Status,
+    Apply,
+    Restore,
+}
+
+fn decoded(file: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let container = Bundle::parse(file)?;
+    ensure!(container.size == expected, "索引与资源包的解压长度不一致");
+    container.decode()
+}
+
+fn check_assets(root: &Path, idx: &Index) -> Result<()> {
+    for key in [UI, FONT, CLIENT] {
+        let r = &idx[key];
+        let path = index::checked_file(root, &r.bundle)?;
+        let data = decoded(&read(&path)?, r.decoded_len)?;
+        let bytes = &data[r.range.clone()];
+        match key {
+            CLIENT => {
+                let (count, title) = patch::check_client(bytes)?;
+                println!("繁中资源  {title}，界面文本表 {count} 行");
+            }
+            UI => ensure!(
+                patch::utf16(bytes)?.contains("Noto Sans CJK TC"),
+                "繁中界面字体设置已改变"
+            ),
+            FONT => ensure!(
+                bytes.starts_with(&[0, 1, 0, 0]) || bytes.starts_with(b"OTTO"),
+                "繁中字型损坏"
+            ),
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+// Swap the Japanese and Traditional Chinese resources, or undo that swap.
+fn toggle_bundle(plain: &[u8], entries: &[(&str, &Resource)]) -> Result<(State, Vec<u8>)> {
+    let mut target = plain.to_vec();
+    let mut status = None;
+    for &(name, r) in entries {
+        ensure!(
+            r.decoded_len == plain.len(),
+            "索引和 {} 长度不符",
+            r.bundle.display()
+        );
+        let range = r.range.clone();
+        ensure!(
+            target[range.clone()] == plain[range.clone()],
+            "索引中的目标区域重叠"
+        );
+        let (state, replacement) = patch::toggle(name, &plain[range.clone()])
+            .with_context(|| format!("核对 {name} 失败"))?;
+        ensure!(
+            status.is_none_or(|old| old == state),
+            "同一包内有不一致的补丁状态"
+        );
+        status = Some(state);
+        target[range].copy_from_slice(&replacement);
+    }
+    Ok((status.context("未找到需要处理的资源")?, target))
+}
+
+struct Plan {
+    changes: Vec<Change>,
+    installed: usize,
+    total: usize,
+}
+
+impl Plan {
+    fn prepare(root: &Path, backups: &Path, idx: &Index, action: Action) -> Result<Self> {
+        let mut groups: Vec<(&Path, Vec<(&str, &Resource)>)> = vec![];
+        for name in [LANGUAGES, ICONS] {
+            let r = &idx[name];
+            if let Some((_, entries)) = groups.iter_mut().find(|(p, _)| *p == r.bundle) {
+                entries.push((name, r));
+            } else {
+                groups.push((&r.bundle, vec![(name, r)]));
+            }
+        }
+        let mut plan = Plan {
+            changes: vec![],
+            installed: 0,
+            total: groups.len(),
+        };
+        for (relative, entries) in groups {
+            let path = index::checked_file(root, relative)?;
+            // If both resources ever share a bundle, keep one original in languages.bak.
+            let backup = if relative == idx[LANGUAGES].bundle {
+                Backup::Languages
+            } else {
+                Backup::Icons
+            };
+            let before = read(&path)?;
+            let src = Bundle::parse(&before)?;
+            let plain = src.decode()?;
+            let (state, target) = toggle_bundle(&plain, &entries)?;
+            let after = match state {
+                State::Original => {
+                    let patched = src.rewrite(&plain, &target)?;
+                    println!("原版，内存校验通过  {}", relative.display());
+                    (action == Action::Apply).then_some(patched)
+                }
+                State::Patched => {
+                    let original = backup
+                        .original(backups, &before)
+                        .context("无法确认原版。请检查对应备份，或用 Steam 验证游戏文件完整性")?;
+                    // The header identifies the patched file. Check the saved
+                    // original independently in both directions before using it.
+                    let saved = Bundle::parse(&original).context("备份中的资源包已损坏")?;
+                    ensure!(
+                        saved.size == src.size && saved.decode()? == target,
+                        "备份与反向核对结果不一致"
+                    );
+                    ensure!(
+                        saved.rewrite(&target, &plain)? == before,
+                        "使用备份无法重建当前补丁文件，已停止"
+                    );
+                    plan.installed += 1;
+                    println!("已安装，日语入口 ja-JP，备份已验证  {}", relative.display());
+                    (action == Action::Restore).then_some(original)
+                }
+            };
+            if let Some(after) = after {
+                plan.changes.push(Change {
+                    path,
+                    backup,
+                    before,
+                    after,
+                });
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn run(game: &Path, action: Action) -> Result<()> {
+    let root = game.join("Bundles2");
+    ensure!(
+        root.canonicalize().context("找不到 Bundles2")? == root,
+        "拒绝链接的 Bundles2 目录"
+    );
+    let index_path = index::checked_file(&root, Path::new("_.index.bin"))?;
+    let backups = game.join(".poe2-zhtw-backups");
+    let index_file = LockedIndex::open(&index_path, action != Action::Status)?;
+    let (stamp, idx) = {
+        let file = index_file.read()?;
+        let data = Bundle::parse(&file)?.decode().context("索引解压失败")?;
+        (digest(&file), index::read(&data)?)
+    };
+    if action != Action::Restore {
+        check_assets(&root, &idx)?;
+    }
+    let plan = Plan::prepare(&root, &backups, &idx, action)?;
+    if action == Action::Status {
+        if plan.installed > 0 && plan.installed < plan.total {
+            println!("部分资源已安装。用 apply 补齐，或用 restore 还原。");
+        }
+        println!("检查完成，未写入任何游戏文件。");
+        return Ok(());
+    }
+    if plan.changes.is_empty() {
+        if action == Action::Apply {
+            println!("日语入口版已安装，无需重复写入。\n{TIP}");
+        } else {
+            println!("已是原版，无需还原。未删除任何备份。");
+        }
+        return Ok(());
+    }
+    let cleanup = storage::commit(&plan.changes, &backups, action == Action::Apply, || {
+        ensure!(
+            digest(&index_file.read()?) == stamp,
+            "资源索引发生变化，请等待更新结束后重试"
+        );
+        Ok(())
+    })?;
+    if action == Action::Apply {
+        println!("安装完成，备份位于 {}\n{TIP}", backups.display());
+    } else {
+        println!(
+            "还原完成，原始文件已逐字节校验。已删除本次使用的 {} 份备份。",
+            cleanup.removed
+        );
+        for warning in cleanup.warnings {
+            eprintln!("还原已成功，清理备份时遇到问题。{warning:#}");
+        }
+    }
+    Ok(())
+}
+
+fn default_game() -> Result<PathBuf> {
+    let exe = env::current_exe()?;
+    let cwd = env::current_dir()?;
+    for base in [exe.parent().unwrap_or(&cwd), cwd.as_path()] {
+        for path in base.ancestors().take(5) {
+            if path.join("Bundles2/_.index.bin").is_file() {
+                return Ok(path.to_path_buf());
+            }
+        }
+    }
+    bail!("未找到 Steam 游戏目录。请用 --game 指定包含 Bundles2 的 Path of Exile 2 文件夹。")
+}
+
+fn cli() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next().unwrap_or_else(|| "status".into());
+    let action = match command.to_str() {
+        Some("status") => Action::Status,
+        Some("apply") => Action::Apply,
+        Some("restore") => Action::Restore,
+        Some("menu") => Action::Status,
+        Some("--help" | "-h") => {
+            println!(
+                "poe2-zhtw [status|apply|restore|menu] [--game 游戏根目录]\n默认只读检查。{REMINDER}\n{TIP}"
+            );
+            return Ok(());
+        }
+        _ => bail!("未知操作。运行 poe2-zhtw --help 查看用法"),
+    };
+    let game = match args.next() {
+        Some(flag) if flag == "--game" => PathBuf::from(args.next().context("--game 缺少路径")?),
+        Some(_) => bail!("多余参数。运行 poe2-zhtw --help 查看用法"),
+        None => default_game()?,
+    }
+    .canonicalize()
+    .context("游戏路径无效")?;
+    ensure!(args.next().is_none(), "参数过多");
+    println!("POE2 Steam 繁中补丁 v{}", env!("CARGO_PKG_VERSION"));
+    println!("游戏目录  {}", game.display());
+    if command != "menu" {
+        return run(&game, action);
+    }
+    println!(
+        "\n{REMINDER}\n\n借用日语入口显示繁中，安装后原有日语界面将不可选。\n安装时会备份原文件，成功还原后自动删除备份。\n"
+    );
+    print!("1 安装    2 还原    3 只读检查    其他键退出\n请选择并回车 > ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    match line.trim() {
+        "1" => run(&game, Action::Apply),
+        "2" => run(&game, Action::Restore),
+        "3" => run(&game, Action::Status),
+        _ => Ok(()),
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    match cli() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("未完成。{err:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

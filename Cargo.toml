@@ -1,0 +1,16 @@
+[package]
+name = "poe2-zhtw"
+version = "0.5.3"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+tempfile = "3.27"
+oozextract = "=0.5.7"
+sha2 = "0.10.9"
+
+[profile.release]
+lto = "thin"
+strip = true
