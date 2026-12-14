@@ -51,6 +51,16 @@ pub fn prepare(game: &Path, backups: &Path, action: Action, plan: &mut Plan) -> 
             == videos,
         "拒绝链接的 Art/Videos 目录"
     );
+    prepare_from(&videos, backups, action, plan, storage::read_optional)
+}
+
+pub fn prepare_from(
+    videos: &Path,
+    backups: &Path,
+    action: Action,
+    plan: &mut Plan,
+    load: impl Fn(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
     if backups.try_exists()? {
         ensure!(backups.symlink_metadata()?.is_dir(), "备份目录不能为链接");
     }
@@ -58,8 +68,7 @@ pub fn prepare(game: &Path, backups: &Path, action: Action, plan: &mut Plan) -> 
     for &(name, srt) in TRACKS {
         let path = videos.join(name);
         let backup = Backup::Subtitle(name);
-        let before =
-            storage::read_optional(&path).with_context(|| format!("读取字幕失败 {name}"))?;
+        let before = load(&path).with_context(|| format!("读取字幕失败 {name}"))?;
         let saved = storage::read_optional(&backup.path(backups))
             .with_context(|| format!("读取字幕备份失败 {name}"))?;
         let mut stale_backup = None;

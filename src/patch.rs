@@ -211,7 +211,7 @@ pub fn check_client(data: &[u8]) -> Result<(u32, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn table(zh: (&str, &str), ja: (&str, &str)) -> Vec<u8> {
@@ -311,6 +311,11 @@ mod tests {
         assert!(toggle(ICONS, &icons_table(original, swapped)).is_err());
         assert!(toggle(ICONS, &icons_table(["jaJP", "fr"], original)).is_err());
         Ok(())
+    }
+
+    pub(crate) fn fixtures() -> [Vec<u8>; 2] {
+        let tags = ["jaJP", "zhTW"];
+        [table(ZH, JA), icons_table(tags, tags)]
     }
 
     #[test]

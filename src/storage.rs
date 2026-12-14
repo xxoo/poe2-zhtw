@@ -127,7 +127,7 @@ impl Backup {
         Ok(data)
     }
 
-    fn load(self, dir: &Path, patched: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn load(self, dir: &Path, patched: &[u8]) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Subtitle(_) => read_optional(&self.path(dir)),
             Self::Languages | Self::Icons => self.original(dir, patched).map(Some),
@@ -198,13 +198,13 @@ impl Change {
     }
 }
 
-fn sync_dir(_dir: &Path) -> Result<()> {
+pub fn sync_dir(_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(_dir)?.sync_all()?;
     Ok(())
 }
 
-fn replace(path: &Path, expected: Option<&[u8]>, output: Option<&[u8]>) -> Result<()> {
+pub fn replace(path: &Path, expected: Option<&[u8]>, output: Option<&[u8]>) -> Result<()> {
     let parent = path.parent().context("缺少目标文件夹")?;
     let check = || -> Result<()> {
         ensure!(

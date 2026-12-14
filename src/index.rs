@@ -1,4 +1,4 @@
-//! Read only the Steam index records needed by this patch.
+//! Read only the Bundles2 index records needed by this patch.
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -29,7 +29,7 @@ pub struct Resource {
 pub type Index = BTreeMap<&'static str, Resource>;
 
 // MurmurHash64A, as used for lower-case UTF-8 paths by the Steam client.
-fn hash(name: &str) -> u64 {
+pub(crate) fn hash(name: &str) -> u64 {
     const M: u64 = 0xc6a4_a793_5bd1_e995;
     let mut h = 0x1337_b33f ^ (name.len() as u64).wrapping_mul(M);
     let (parts, tail) = name.as_bytes().as_chunks::<8>();
@@ -77,7 +77,7 @@ pub fn read(data: &[u8]) -> Result<Index> {
         directories > 0
             && end + 4 + 20 * directories <= data.len()
             && root == 0xf42a94e69cff42fe_u64.to_le_bytes(),
-        "不支持的 Steam 资源索引格式"
+        "不支持的资源索引格式"
     );
     let hashes = FILES.map(hash);
     let mut index = Index::new();
@@ -103,7 +103,7 @@ pub fn read(data: &[u8]) -> Result<Index> {
     for name in FILES {
         ensure!(
             index.contains_key(name),
-            "找不到 {name}，请确认这是含繁中资源的 POE2 Steam 版"
+            "找不到 {name}，请确认这是含繁中资源的 POE2 国际版"
         );
     }
     Ok(index)

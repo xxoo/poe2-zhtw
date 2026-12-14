@@ -1,4 +1,5 @@
 mod bundle;
+mod ggpk;
 mod index;
 mod patch;
 #[cfg(test)]
@@ -17,7 +18,7 @@ use std::{
 };
 use storage::{Backup, Change, LockedIndex, digest, read};
 
-const REMINDER: &str = "请先完全退出游戏。Steam 更新或验证游戏文件期间，请勿使用本工具。";
+const REMINDER: &str = "请先完全退出游戏。游戏更新或验证文件期间，请勿使用本工具。";
 const TIP: &str = "安装后请在「选项」>「游戏」>「语言」中选择「繁體中文」，并开启「啟用字幕」。聊天列表中的「繁體中文」仍对应日语频道。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,10 +35,13 @@ fn decoded(file: &[u8], expected: usize) -> Result<Vec<u8>> {
 }
 
 fn check_assets(root: &Path, idx: &Index) -> Result<()> {
+    check_assets_from(idx, |path| read(&index::checked_file(root, path)?))
+}
+
+fn check_assets_from(idx: &Index, load: impl Fn(&Path) -> Result<Vec<u8>>) -> Result<()> {
     for key in [UI, FONT, CLIENT] {
         let r = &idx[key];
-        let path = index::checked_file(root, &r.bundle)?;
-        let data = decoded(&read(&path)?, r.decoded_len)?;
+        let data = decoded(&load(&r.bundle)?, r.decoded_len)?;
         let bytes = &data[r.range.clone()];
         match key {
             CLIENT => {
@@ -94,6 +98,19 @@ struct Plan {
 
 impl Plan {
     fn prepare(root: &Path, backups: &Path, idx: &Index, action: Action) -> Result<Self> {
+        Self::from_bundles(backups, idx, action, |relative| {
+            let path = index::checked_file(root, relative)?;
+            let before = read(&path)?;
+            Ok((path, before))
+        })
+    }
+
+    fn from_bundles(
+        backups: &Path,
+        idx: &Index,
+        action: Action,
+        load: impl Fn(&Path) -> Result<(PathBuf, Vec<u8>)>,
+    ) -> Result<Self> {
         let mut groups: Vec<(&Path, Vec<(&str, &Resource)>)> = vec![];
         for name in [LANGUAGES, ICONS] {
             let r = &idx[name];
@@ -109,14 +126,13 @@ impl Plan {
             total: groups.len(),
         };
         for (relative, entries) in groups {
-            let path = index::checked_file(root, relative)?;
+            let (path, before) = load(relative)?;
             // If both resources ever share a bundle, keep one original in languages.bak.
             let backup = if relative == idx[LANGUAGES].bundle {
                 Backup::Languages
             } else {
                 Backup::Icons
             };
-            let before = read(&path)?;
             let src = Bundle::parse(&before)?;
             let plain = src.decode()?;
             let (state, target) = toggle_bundle(&plain, &entries)?;
@@ -129,7 +145,7 @@ impl Plan {
                 State::Patched => {
                     let original = backup
                         .original(backups, &before)
-                        .context("无法确认原版。请检查对应备份，或用 Steam 验证游戏文件完整性")?;
+                        .context("无法确认原版。请检查对应备份，或用客户端验证游戏文件完整性")?;
                     // The header identifies the patched file. Check the saved
                     // original independently in both directions before using it.
                     let saved = Bundle::parse(&original).context("备份中的资源包已损坏")?;
@@ -161,6 +177,13 @@ impl Plan {
 }
 
 fn run(game: &Path, action: Action) -> Result<()> {
+    if game.join("Content.ggpk").try_exists()? {
+        ensure!(
+            !game.join("Bundles2/_.index.bin").try_exists()?,
+            "同时发现 Content.ggpk 和独立 Bundles2 索引，无法确定游戏版本"
+        );
+        return ggpk::run(game, action);
+    }
     let root = game.join("Bundles2");
     ensure!(
         root.canonicalize().context("找不到 Bundles2")? == root,
@@ -179,19 +202,7 @@ fn run(game: &Path, action: Action) -> Result<()> {
     }
     let mut plan = Plan::prepare(&root, &backups, &idx, action)?;
     subtitles::prepare(game, &backups, action, &mut plan)?;
-    if action == Action::Status {
-        if plan.installed > 0 && plan.installed < plan.total {
-            println!("部分资源已安装。用 apply 补齐，或用 restore 还原。");
-        }
-        println!("检查完成，未写入任何游戏文件。");
-        return Ok(());
-    }
-    if plan.changes.is_empty() {
-        if action == Action::Apply {
-            println!("日语入口版及繁中字幕已安装，无需重复写入。\n{TIP}");
-        } else {
-            println!("已是原版，无需还原。未删除任何备份。");
-        }
+    if finished(&plan, action) {
         return Ok(());
     }
     let cleanup = storage::commit(&plan.changes, &backups, action == Action::Apply, || {
@@ -201,6 +212,30 @@ fn run(game: &Path, action: Action) -> Result<()> {
         );
         Ok(())
     })?;
+    report(action, &backups, cleanup);
+    Ok(())
+}
+
+fn finished(plan: &Plan, action: Action) -> bool {
+    if action == Action::Status {
+        if plan.installed > 0 && plan.installed < plan.total {
+            println!("部分资源已安装。用 apply 补齐，或用 restore 还原。");
+        }
+        println!("检查完成，未写入任何游戏文件。");
+        return true;
+    }
+    if plan.changes.is_empty() {
+        if action == Action::Apply {
+            println!("日语入口版及繁中字幕已安装，无需重复写入。\n{TIP}");
+        } else {
+            println!("已是原版，无需还原。未删除任何备份。");
+        }
+        return true;
+    }
+    false
+}
+
+fn report(action: Action, backups: &Path, cleanup: storage::Cleanup) {
     if action == Action::Apply {
         if cleanup.removed > 0 {
             println!("已删除 {} 份缺失字幕的同名旧备份。", cleanup.removed);
@@ -215,7 +250,6 @@ fn run(game: &Path, action: Action) -> Result<()> {
             eprintln!("还原已成功，清理备份时遇到问题。{warning:#}");
         }
     }
-    Ok(())
 }
 
 fn default_game() -> Result<PathBuf> {
@@ -223,12 +257,12 @@ fn default_game() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     for base in [exe.parent().unwrap_or(&cwd), cwd.as_path()] {
         for path in base.ancestors().take(5) {
-            if path.join("Bundles2/_.index.bin").is_file() {
+            if path.join("Bundles2/_.index.bin").is_file() || path.join("Content.ggpk").is_file() {
                 return Ok(path.to_path_buf());
             }
         }
     }
-    bail!("未找到 Steam 游戏目录。请用 --game 指定包含 Bundles2 的 Path of Exile 2 文件夹。")
+    bail!("未找到游戏目录。请用 --game 指定包含 Bundles2 或 Content.ggpk 的游戏根目录。")
 }
 
 fn cli() -> Result<()> {
@@ -238,25 +272,34 @@ fn cli() -> Result<()> {
         Some("status") => Action::Status,
         Some("apply") => Action::Apply,
         Some("restore") => Action::Restore,
-        Some("menu") => Action::Status,
+        Some("menu" | "recover") => Action::Status,
         Some("--help" | "-h") => {
             println!(
-                "poe2-zhtw [status|apply|restore|menu] [--game 游戏根目录]\n默认只读检查。{REMINDER}\n{TIP}"
+                "poe2-zhtw [status|apply|restore|menu|recover] [--game 游戏根目录]\nrecover 用于回滚中断的 GGPK 写入。\n默认只读检查。{REMINDER}\n{TIP}"
             );
             return Ok(());
         }
         _ => bail!("未知操作。运行 poe2-zhtw --help 查看用法"),
     };
-    let game = match args.next() {
-        Some(flag) if flag == "--game" => PathBuf::from(args.next().context("--game 缺少路径")?),
-        Some(_) => bail!("多余参数。运行 poe2-zhtw --help 查看用法"),
+    let mut root = None;
+    while let Some(flag) = args.next() {
+        let value = PathBuf::from(args.next().context("选项缺少路径")?);
+        match flag.to_str() {
+            Some("--game") if root.is_none() => root = Some(value),
+            _ => bail!("未知或重复的参数"),
+        }
+    }
+    let game = match root {
+        Some(p) => p,
         None => default_game()?,
     }
     .canonicalize()
     .context("游戏路径无效")?;
-    ensure!(args.next().is_none(), "参数过多");
-    println!("POE2 Steam 繁中补丁 v{}", env!("CARGO_PKG_VERSION"));
+    println!("POE2 繁中补丁 v{}", env!("CARGO_PKG_VERSION"));
     println!("游戏目录  {}", game.display());
+    if command == "recover" {
+        return ggpk::recover(&game);
+    }
     if command != "menu" {
         return run(&game, action);
     }

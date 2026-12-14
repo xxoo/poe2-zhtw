@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Run the local tool from the Steam game directory regardless of Finder's cwd.
+# Run the local tool from the game directory regardless of Finder's cwd.
 set -u
 cd -- "${0:A:h}" || exit 1
 ./poe2-zhtw menu

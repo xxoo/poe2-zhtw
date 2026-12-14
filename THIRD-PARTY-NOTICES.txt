@@ -1,4 +1,4 @@
-Poe2ZhTW 0.5.9 · Windows x64 · macOS arm64
+Poe2ZhTW 0.6.1 · Windows x64 · macOS arm64
 Rust dependencies and notices
 
 anstream 1.0.1, anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, colorchoice 1.0.6, env_filter 2.1.0, env_logger 0.11.13, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, anstyle-wincon 3.0.12 
