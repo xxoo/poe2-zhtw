@@ -68,7 +68,19 @@ jobs:
             python_cmd=python3
           fi
           cd dist
-          "$python_cmd" -m zipfile -c "Poe2ZhTW-${GITHUB_REF_NAME#v}-$PLATFORM.zip" Poe2ZhTW
+          package="Poe2ZhTW-${GITHUB_REF_NAME#v}-$PLATFORM.zip"
+          "$python_cmd" -m zipfile -c "$package" Poe2ZhTW
+          "$python_cmd" - "$package" <<'PY'
+          import sys
+          import zipfile
+
+          markers = (b"--diff", b"undo-diff", b"POE2DIF1", b"POE2_TEST_GGPK_COPY")
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for name in archive.namelist():
+                  data = archive.read(name)
+                  if name.endswith((".diff", ".pending")) or any(m in data for m in markers):
+                      raise SystemExit(f"Unexpected test or recovery artifact in {name}")
+          PY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -104,7 +116,7 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS.txt
 
           cat > "$RUNNER_TEMP/notes.md" <<'EOF'
-          适用于 Steam 国际版《Path of Exile 2》。请先退出游戏，等待 Steam 更新或验证完成。将解压出的整个 `Poe2ZhTW` 文件夹放在游戏目录下，与 `Bundles2` 并列。
+          适用于《Path of Exile 2》国际服的 Steam 版及独立客户端。请先退出游戏，等待更新或验证完成。将解压出的整个 `Poe2ZhTW` 文件夹放在游戏目录下，与 `Bundles2` 或 `Content.ggpk` 并列。
 
           - Windows x64 下载 `windows-x64.zip` 结尾的压缩包，双击 `繁中补丁.cmd`。
           - macOS（Apple Silicon）下载 `macos-arm64.zip` 结尾的压缩包，双击 `繁中补丁.command`。
