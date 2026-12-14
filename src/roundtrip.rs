@@ -126,7 +126,15 @@ pub fn synthetic_shared(files: [(&'static str, Vec<u8>); 2]) -> Result<()> {
 #[test]
 #[ignore = "uses the local Steam installation as a read-only source"]
 fn steam_copy_roundtrip() -> Result<()> {
-    let game = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let game = env::var_os("POE2_TEST_GAME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .to_owned()
+        })
+        .canonicalize()?;
     let source = game.join("Bundles2").canonicalize()?;
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?.join("Bundles2");
@@ -148,22 +156,94 @@ fn steam_copy_roundtrip() -> Result<()> {
         Action::Restore,
     )?;
     for c in initial.changes {
-        fs::write(c.path, c.after)?;
+        fs::write(c.path, c.after.unwrap())?;
     }
-    // Drive the actual commands from a standalone directory with only Bundles2.
+    // Exercise the real CLI paths on copies only. Reconstruct the original
+    // subtitle files first if the source already has the complete patch.
     let isolated = root.parent().unwrap();
+    let videos = isolated.join("Art/Videos");
+    fs::create_dir_all(&videos)?;
+    let mut source_plan = Plan::default();
+    subtitles::prepare(
+        &game,
+        &game.join(".poe2-zhtw-backups"),
+        Action::Restore,
+        &mut source_plan,
+    )?;
+    let mut originals = Vec::new();
+    for &(name, _) in subtitles::TRACKS {
+        let source = game.join("Art/Videos").join(name);
+        let dest = videos.join(name);
+        let original = match source_plan.changes.iter().find(|c| c.path == source) {
+            Some(c) => c.after.clone(),
+            None => storage::read_optional(&source)?,
+        };
+        if let Some(bytes) = &original {
+            fs::write(&dest, bytes)?;
+        }
+        originals.push((dest, original));
+    }
     fs::write(root.join("_.index.bin"), &compressed)?;
     let fingerprint = |key: &str| -> Result<_> { Ok(digest(&read(&root.join(&idx[key].bundle))?)) };
     let original = [fingerprint(LANGUAGES)?, fingerprint(ICONS)?];
     run(isolated, Action::Status)?;
     assert!(!backups.try_exists()?);
+    // A failed combined install must roll back both bundles and loose files.
+    let mut all = Plan::prepare(&root, &backups, &idx, Action::Apply)?;
+    subtitles::prepare(isolated, &backups, Action::Apply, &mut all)?;
+    let step = Cell::new(0);
+    let failed = storage::commit(&all.changes, &backups, true, || {
+        step.set(step.get() + 1);
+        ensure!(step.get() != 3, "模拟写入字幕后索引变化");
+        Ok(())
+    });
+    assert!(failed.is_err() && step.get() == 3);
+    assert_eq!([fingerprint(LANGUAGES)?, fingerprint(ICONS)?], original);
+    for (path, data) in &originals {
+        assert_eq!(&storage::read_optional(path)?, data);
+    }
+    drop(all);
+    // The previous release may already have installed just the UI.
+    let ui = Plan::prepare(&root, &backups, &idx, Action::Apply)?;
+    storage::commit(&ui.changes, &backups, true, || Ok(()))?;
+    let saved_ui = read(&backups.join("languages.bak"))?;
     run(isolated, Action::Apply)?;
     assert_ne!(fingerprint(LANGUAGES)?, original[0]);
     assert_ne!(fingerprint(ICONS)?, original[1]);
+    for (path, old) in &originals {
+        assert_ne!(&storage::read_optional(path)?, old);
+        let backup = backups.join(path.file_name().unwrap());
+        assert_eq!(&storage::read_optional(&backup)?, old);
+    }
+    run(isolated, Action::Apply)?;
+    assert_eq!(read(&backups.join("languages.bak"))?, saved_ui);
+    assert_eq!(
+        fs::read_dir(&backups)?.count(),
+        ui.total + originals.iter().filter(|(_, old)| old.is_some()).count()
+    );
     run(isolated, Action::Restore)?;
     for (key, expected) in [LANGUAGES, ICONS].into_iter().zip(original) {
         assert_eq!(fingerprint(key)?, expected);
     }
+    for (path, data) in &originals {
+        assert_eq!(&storage::read_optional(path)?, data);
+    }
+    assert_eq!(fs::read_dir(&backups)?.count(), 0);
+    // Simulate a deleted custom opening on a Steam copy with both bundles patched.
+    let opening = videos.join(subtitles::OPENING);
+    let saved = backups.join(subtitles::OPENING);
+    fs::write(&opening, b"custom opening")?;
+    run(isolated, Action::Apply)?;
+    fs::remove_file(&opening)?;
+    run(isolated, Action::Status)?;
+    assert_eq!(read(&saved)?, b"custom opening");
+    run(isolated, Action::Apply)?;
+    assert!(opening.is_file() && !saved.try_exists()?);
+    assert_eq!(read(&backups.join("languages.bak"))?, saved_ui);
+    run(isolated, Action::Restore)?;
+    assert!(!opening.try_exists()?);
+    assert_eq!(fs::read_dir(&backups)?.count(), 0);
+    assert_eq!([fingerprint(LANGUAGES)?, fingerprint(ICONS)?], original);
     exercise(&root, &backups, &idx)
 }
 

@@ -1,0 +1,2 @@
+# Embed the exact UTF-8 BOM and CRLF bytes on every platform.
+/subtitles/*.srt -text whitespace=cr-at-eol

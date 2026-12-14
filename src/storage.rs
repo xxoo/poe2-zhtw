@@ -1,5 +1,6 @@
-//! One fixed backup per target. The sole header field is SHA-256 of the
-//! patched bundle, followed by the original bundle, including compressed bytes.
+//! One fixed backup per target. Bundles store the patched SHA-256.
+//! Each existing subtitle is backed up verbatim. A newly created subtitle
+//! has no backup, while an originally empty file has a zero-byte backup.
 use crate::bundle::LIMIT;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,14 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
         path.display()
     );
     read_handle(&File::open(path)?).with_context(|| format!("无法读取 {}", path.display()))
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match path.symlink_metadata() {
+        Ok(_) => read(path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn read_handle(f: &File) -> Result<Vec<u8>> {
@@ -85,68 +94,103 @@ impl LockedIndex {
 pub enum Backup {
     Languages,
     Icons,
+    Subtitle(&'static str),
 }
 
 impl Backup {
-    fn path(self, dir: &Path) -> PathBuf {
-        dir.join(match self {
-            Self::Languages => "languages.bak",
-            Self::Icons => "icons.bak",
-        })
+    pub fn path(self, dir: &Path) -> PathBuf {
+        match self {
+            Self::Languages => dir.join("languages.bak"),
+            Self::Icons => dir.join("icons.bak"),
+            Self::Subtitle(name) => dir.join(name),
+        }
     }
 
-    pub fn original(self, dir: &Path, patched: &[u8]) -> Result<Vec<u8>> {
+    fn read_backup(self, dir: &Path) -> Result<Vec<u8>> {
         ensure!(
             dir.symlink_metadata().is_ok_and(|m| m.is_dir()),
             "缺少有效的备份目录"
         );
         let path = self.path(dir);
-        let mut data = read(&path).with_context(|| format!("无法读取备份 {}", path.display()))?;
-        ensure!(data.len() > 32, "备份不完整 {}", path.display());
+        read(&path).with_context(|| format!("无法读取备份 {}", path.display()))
+    }
+
+    pub fn original(self, dir: &Path, patched: &[u8]) -> Result<Vec<u8>> {
+        let mut data = self.read_backup(dir)?;
+        ensure!(data.len() > 32, "备份不完整 {}", self.path(dir).display());
         ensure!(
             data[..32] == digest(patched),
             "备份中的 SHA-256 与当前补丁文件不匹配 {}",
-            path.display()
+            self.path(dir).display()
         );
         data.drain(..32);
         Ok(data)
+    }
+
+    fn load(self, dir: &Path, patched: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Subtitle(_) => read_optional(&self.path(dir)),
+            Self::Languages | Self::Icons => self.original(dir, patched).map(Some),
+        }
     }
 }
 
 pub struct Change {
     pub path: PathBuf,
     pub backup: Backup,
-    pub before: Vec<u8>,
-    pub after: Vec<u8>,
+    // Snapshot for reversible cleanup if a previously backed-up subtitle vanished.
+    pub stale_backup: Option<Vec<u8>>,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
 }
 
 impl Change {
     fn save_backup(&self, dir: &Path) -> Result<()> {
         let dest = self.backup.path(dir);
+        if matches!(self.backup, Backup::Subtitle(_)) {
+            // No original to save. Any stale backup is removed with the game writes.
+            if self.before.is_none() {
+                return Ok(());
+            }
+            let saved = read_optional(&dest)?;
+            // A retry after rollback may already have the right backup.
+            if saved == self.before {
+                return Ok(());
+            }
+            ensure!(
+                saved.is_none(),
+                "字幕备份已变化，拒绝覆盖 {}",
+                dest.display()
+            );
+            return replace(&dest, None, self.before.as_deref());
+        }
         match dest.symlink_metadata() {
             Ok(meta) => ensure!(meta.is_file(), "备份路径不是普通文件 {}", dest.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
         let mut tmp = NamedTempFile::new_in(dir)?;
-        tmp.write_all(&digest(&self.after))?;
-        tmp.write_all(&self.before)?;
+        let patched = self.after.as_deref().context("缺少补丁内容")?;
+        tmp.write_all(&digest(patched))?;
+        tmp.write_all(self.before.as_deref().context("缺少原始资源包")?)?;
         tmp.as_file().sync_all()?;
         tmp.persist(&dest)?;
         sync_dir(dir)?;
         ensure!(
-            self.backup.original(dir, &self.after)? == self.before,
+            self.backup.load(dir, patched)? == self.before,
             "备份写入后校验失败 {}",
             dest.display()
         );
         Ok(())
     }
 
-    // Recheck the header and payload in case the fixed file was replaced.
+    // Recheck the backup in case it was replaced during the restore.
     fn remove_used_backup(&self, dir: &Path) -> Result<()> {
         let path = self.backup.path(dir);
         ensure!(
-            self.backup.original(dir, &self.before)? == self.after,
+            self.backup
+                .load(dir, self.before.as_deref().context("缺少已安装文件")?)?
+                == self.after,
             "备份内容已变化，保留文件 {}",
             path.display()
         );
@@ -160,22 +204,45 @@ fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn replace(path: &Path, expected: &[u8], output: &[u8]) -> Result<()> {
+fn replace(path: &Path, expected: Option<&[u8]>, output: Option<&[u8]>) -> Result<()> {
     let parent = path.parent().context("缺少目标文件夹")?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(output)?;
-    tmp.as_file()
-        .set_permissions(fs::metadata(path)?.permissions())?;
-    tmp.as_file().sync_all()?;
-    ensure!(read(tmp.path())? == output, "临时文件写入校验失败");
+    let check = || -> Result<()> {
+        ensure!(
+            read_optional(path)?.as_deref() == expected,
+            "文件在准备期间被更新，拒绝覆盖 {}",
+            path.display()
+        );
+        Ok(())
+    };
+    match output {
+        Some(data) => {
+            let mut tmp = NamedTempFile::new_in(parent)?;
+            tmp.write_all(data)?;
+            if expected.is_some() {
+                tmp.as_file()
+                    .set_permissions(fs::metadata(path)?.permissions())?;
+            }
+            tmp.as_file().sync_all()?;
+            ensure!(read(tmp.path())? == data, "临时文件写入校验失败");
+            check()?;
+            if expected.is_some() {
+                tmp.persist(path)?;
+            } else {
+                tmp.persist_noclobber(path)?;
+            }
+        }
+        None => {
+            ensure!(expected.is_some(), "没有可移除的补丁文件");
+            check()?;
+            fs::remove_file(path)?;
+        }
+    }
+    sync_dir(parent)?;
     ensure!(
-        read(path)? == expected,
-        "文件在准备期间被更新，拒绝覆盖 {}",
+        read_optional(path)?.as_deref() == output,
+        "{} 写入后校验失败",
         path.display()
     );
-    tmp.persist(path)?;
-    sync_dir(parent)?;
-    ensure!(read(path)? == output, "{} 写入后校验失败", path.display());
     Ok(())
 }
 
@@ -186,7 +253,7 @@ pub struct Cleanup {
 }
 
 // A crash between files leaves both individual files valid. The next
-// invocation classifies each bundle independently and can resume or undo.
+// invocation classifies each file independently and can resume or undo.
 pub fn commit(
     changes: &[Change],
     backups: &Path,
@@ -195,16 +262,36 @@ pub fn commit(
 ) -> Result<Cleanup> {
     // Validate the whole plan before replacing even a single old backup.
     check_index()?;
+    let mut writes = Vec::with_capacity(changes.len());
     for (i, c) in changes.iter().enumerate() {
         ensure!(
             changes[..i].iter().all(|prev| prev.backup != c.backup),
-            "多个资源包使用相同的备份路径"
+            "多个文件使用相同的备份路径"
         );
+        if matches!(c.backup, Backup::Subtitle(_)) && (!installing || c.before.is_none()) {
+            let path = c.backup.path(backups);
+            let expected = if installing {
+                &c.stale_backup
+            } else {
+                &c.after
+            };
+            ensure!(
+                read_optional(&path)? == *expected,
+                "字幕备份已变化，请重试 {}",
+                path.display()
+            );
+            // Remove the old backup before recreating the subtitle. Both
+            // writes are checked and reversed together on failure.
+            if installing && let Some(old) = expected.as_deref() {
+                writes.push((path, Some(old), None));
+            }
+        }
         ensure!(
-            read(&c.path)? == c.before,
+            read_optional(&c.path)? == c.before,
             "资源已被更新，请重试 {}",
             c.path.display()
         );
+        writes.push((c.path.clone(), c.before.as_deref(), c.after.as_deref()));
     }
     if installing {
         if !backups.try_exists()? {
@@ -218,36 +305,33 @@ pub fn commit(
     }
     let mut attempted = 0;
     let result = (|| -> Result<()> {
-        for c in changes {
+        for (path, before, after) in &writes {
             attempted += 1;
-            replace(&c.path, &c.before, &c.after)
-                .with_context(|| format!("无法写入 {}", c.path.display()))?;
+            replace(path, *before, *after)
+                .with_context(|| format!("无法写入 {}", path.display()))?;
         }
         check_index()?;
-        // An earlier bundle could have changed while the later ones were
-        // being written. Verify the whole restore before discarding anything.
-        if !installing {
-            for c in changes {
-                ensure!(
-                    read(&c.path)? == c.after,
-                    "还原结果发生变化 {}",
-                    c.path.display()
-                );
-            }
+        // Check all targets after the last write and before retiring backups.
+        for (path, _, after) in &writes {
+            ensure!(
+                read_optional(path)?.as_deref() == *after,
+                "写入结果发生变化 {}",
+                path.display()
+            );
         }
         Ok::<_, anyhow::Error>(())
     })();
     if let Err(error) = result {
         let mut problems = Vec::new();
-        for c in changes[..attempted].iter().rev() {
+        for (path, before, after) in writes[..attempted].iter().rev() {
             let undone = (|| -> Result<()> {
-                if read(&c.path)? != c.before {
-                    replace(&c.path, &c.after, &c.before)?;
+                if read_optional(path)?.as_deref() != *before {
+                    replace(path, *after, *before)?;
                 }
                 Ok(())
             })();
             if let Err(e) = undone {
-                problems.push(format!("{} ({e:#})", c.path.display()));
+                problems.push(format!("{} ({e:#})", path.display()));
             }
         }
         if !problems.is_empty() {
@@ -258,10 +342,12 @@ pub fn commit(
         }
         return Err(error.context("操作中止，已回滚本次写入"));
     }
-    // Deletion is best-effort and deliberately outside the rollback scope.
     let mut cleanup = Cleanup::default();
-    if !installing {
-        for c in changes {
+    if installing {
+        cleanup.removed = writes.len() - changes.len();
+    } else {
+        // Only cleanup after a successful restore is best-effort.
+        for c in changes.iter().filter(|c| c.after.is_some()) {
             match c.remove_used_backup(backups) {
                 Ok(()) => cleanup.removed += 1,
                 Err(e) => cleanup.warnings.push(e),
@@ -291,10 +377,11 @@ mod tests {
                 } else {
                     Backup::Icons
                 },
-                before: vec![i; 13],
-                after: vec![i + 2; 21],
+                stale_backup: None,
+                before: Some(vec![i; 13]),
+                after: Some(vec![i + 2; 21]),
             };
-            fs::write(&c.path, &c.before)?;
+            fs::write(&c.path, c.before.as_deref().unwrap())?;
             changes.push(c);
         }
         commit(&changes, backups, true, || Ok(()))?;
@@ -319,7 +406,7 @@ mod tests {
         assert_eq!(cleanup.removed, 1);
         assert!(cleanup.warnings.is_empty());
         assert!(!used.try_exists()?);
-        assert_eq!(&read(&history)?[32..], changes[0].after);
+        assert_eq!(&read(&history)?[32..], changes[0].after.as_deref().unwrap());
         assert!(unused.is_file());
         assert_eq!(read(&dir.join("note"))?, b"keep");
         Ok(())
@@ -337,8 +424,8 @@ mod tests {
         });
         assert!(result.is_err() && checked.get());
         for c in &changes {
-            assert_eq!(read(&c.path)?, c.before);
-            assert_eq!(c.backup.original(&dir, &c.before)?, c.after);
+            assert_eq!(read_optional(&c.path)?, c.before);
+            assert_eq!(c.backup.load(&dir, c.before.as_deref().unwrap())?, c.after);
         }
         Ok(())
     }
@@ -360,12 +447,14 @@ mod tests {
         assert_eq!(cleanup.removed, 1);
         assert_eq!(cleanup.warnings.len(), 1);
         assert_eq!(
-            changes[0].backup.original(&dir, &changes[1].before)?,
+            changes[0]
+                .backup
+                .load(&dir, changes[1].before.as_deref().unwrap())?,
             changes[1].after
         );
         assert!(!second.try_exists()?);
         for c in &changes {
-            assert_eq!(read(&c.path)?, c.after);
+            assert_eq!(read_optional(&c.path)?, c.after);
         }
         Ok(())
     }
@@ -379,17 +468,17 @@ mod tests {
             // Steam replaced both bundles with a new unpatched build.
             for (index, c) in changes.iter_mut().enumerate() {
                 let id = 2 * generation + index as u8;
-                c.before = vec![id; 40 + generation as usize];
-                c.after = vec![id + 10; 80];
-                fs::write(&c.path, &c.before)?;
-                assert!(c.backup.original(&dir, &c.after).is_err());
+                c.before = Some(vec![id; 40 + generation as usize]);
+                c.after = Some(vec![id + 10; 80]);
+                fs::write(&c.path, c.before.as_deref().unwrap())?;
+                assert!(c.backup.load(&dir, c.after.as_deref().unwrap()).is_err());
             }
             commit(&changes, &dir, true, || Ok(()))?;
             assert_eq!(fs::read_dir(&dir)?.count(), 2);
             for (name, c) in ["languages.bak", "icons.bak"].into_iter().zip(&changes) {
                 let data = read(&dir.join(name))?;
-                assert_eq!(data[..32], digest(&c.after));
-                assert_eq!(data[32..], c.before);
+                assert_eq!(data[..32], digest(c.after.as_deref().unwrap()));
+                assert_eq!(&data[32..], c.before.as_deref().unwrap());
             }
         }
         for c in &mut changes {
@@ -397,7 +486,7 @@ mod tests {
         }
         assert_eq!(commit(&changes, &dir, false, || Ok(()))?.removed, 2);
         for c in changes {
-            assert_eq!(read(&c.path)?, c.after);
+            assert_eq!(read_optional(&c.path)?, c.after);
         }
         Ok(())
     }
@@ -413,7 +502,7 @@ mod tests {
         fs::write(&second, b"Steam update")?;
         assert!(commit(&changes, &dir, true, || Ok(())).is_err());
         assert_eq!(read(&first)?, saved);
-        fs::write(&second, &changes[1].before)?;
+        fs::write(&second, changes[1].before.as_deref().unwrap())?;
         changes[1].backup = changes[0].backup;
         assert!(commit(&changes, &dir, true, || Ok(())).is_err());
         assert_eq!(read(&first)?, saved);
@@ -449,19 +538,20 @@ mod tests {
         let c = Change {
             path: temp.path().join("lang"),
             backup: Backup::Languages,
-            before: vec![1; 80],
-            after: vec![2; 100],
+            stale_backup: None,
+            before: Some(vec![1; 80]),
+            after: Some(vec![2; 100]),
         };
-        fs::write(&c.path, &c.before)?;
+        fs::write(&c.path, c.before.as_deref().unwrap())?;
         let dir = temp.path().join("backups");
         let changes = std::slice::from_ref(&c);
         commit(changes, &dir, true, || Ok(()))?;
-        assert_eq!(c.backup.original(&dir, &c.after)?, c.before);
-        assert!(c.backup.original(&dir, b"other build").is_err());
+        assert_eq!(c.backup.load(&dir, c.after.as_deref().unwrap())?, c.before);
+        assert!(c.backup.load(&dir, b"other build").is_err());
         fs::write(c.backup.path(&dir), [0; 112])?;
-        assert!(c.backup.original(&dir, &c.after).is_err());
-        fs::write(c.backup.path(&dir), digest(&c.after))?;
-        assert!(c.backup.original(&dir, &c.after).is_err());
+        assert!(c.backup.load(&dir, c.after.as_deref().unwrap()).is_err());
+        fs::write(c.backup.path(&dir), digest(c.after.as_deref().unwrap()))?;
+        assert!(c.backup.load(&dir, c.after.as_deref().unwrap()).is_err());
         fs::write(&c.path, b"steam update")?;
         assert!(commit(changes, &dir, false, || Ok(())).is_err());
         assert_eq!(read(&c.path)?, b"steam update");
@@ -482,8 +572,9 @@ mod tests {
                 } else {
                     Backup::Icons
                 },
-                before: vec![n; 12],
-                after: vec![n + 2; 23],
+                stale_backup: None,
+                before: Some(vec![n; 12]),
+                after: Some(vec![n + 2; 23]),
             });
         }
         let checked = Cell::new(0);
@@ -494,7 +585,7 @@ mod tests {
         });
         assert!(result.is_err() && checked.get() == 3);
         for c in changes {
-            assert_eq!(read(&c.path)?, c.before);
+            assert_eq!(read_optional(&c.path)?, c.before);
         }
         Ok(())
     }

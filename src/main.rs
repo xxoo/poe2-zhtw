@@ -4,6 +4,7 @@ mod patch;
 #[cfg(test)]
 mod roundtrip;
 mod storage;
+mod subtitles;
 
 use anyhow::{Context, Result, bail, ensure};
 use bundle::Bundle;
@@ -17,7 +18,7 @@ use std::{
 use storage::{Backup, Change, LockedIndex, digest, read};
 
 const REMINDER: &str = "请先完全退出游戏。Steam 更新或验证游戏文件期间，请勿使用本工具。";
-const TIP: &str = "安装后请在「选项」>「游戏」>「语言」中选择「繁體中文」。聊天列表中的「繁體中文」仍对应日语频道。";
+const TIP: &str = "安装后请在「选项」>「游戏」>「语言」中选择「繁體中文」，并开启「啟用字幕」。聊天列表中的「繁體中文」仍对应日语频道。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -84,6 +85,7 @@ fn toggle_bundle(plain: &[u8], entries: &[(&str, &Resource)]) -> Result<(State, 
     Ok((status.context("未找到需要处理的资源")?, target))
 }
 
+#[derive(Default)]
 struct Plan {
     changes: Vec<Change>,
     installed: usize,
@@ -148,8 +150,9 @@ impl Plan {
                 plan.changes.push(Change {
                     path,
                     backup,
-                    before,
-                    after,
+                    stale_backup: None,
+                    before: Some(before),
+                    after: Some(after),
                 });
             }
         }
@@ -174,7 +177,8 @@ fn run(game: &Path, action: Action) -> Result<()> {
     if action != Action::Restore {
         check_assets(&root, &idx)?;
     }
-    let plan = Plan::prepare(&root, &backups, &idx, action)?;
+    let mut plan = Plan::prepare(&root, &backups, &idx, action)?;
+    subtitles::prepare(game, &backups, action, &mut plan)?;
     if action == Action::Status {
         if plan.installed > 0 && plan.installed < plan.total {
             println!("部分资源已安装。用 apply 补齐，或用 restore 还原。");
@@ -184,7 +188,7 @@ fn run(game: &Path, action: Action) -> Result<()> {
     }
     if plan.changes.is_empty() {
         if action == Action::Apply {
-            println!("日语入口版已安装，无需重复写入。\n{TIP}");
+            println!("日语入口版及繁中字幕已安装，无需重复写入。\n{TIP}");
         } else {
             println!("已是原版，无需还原。未删除任何备份。");
         }
@@ -198,6 +202,9 @@ fn run(game: &Path, action: Action) -> Result<()> {
         Ok(())
     })?;
     if action == Action::Apply {
+        if cleanup.removed > 0 {
+            println!("已删除 {} 份缺失字幕的同名旧备份。", cleanup.removed);
+        }
         println!("安装完成，备份位于 {}\n{TIP}", backups.display());
     } else {
         println!(
@@ -254,7 +261,7 @@ fn cli() -> Result<()> {
         return run(&game, action);
     }
     println!(
-        "\n{REMINDER}\n\n借用日语入口显示繁中，安装后原有日语界面将不可选。\n安装时会备份原文件，成功还原后自动删除备份。\n"
+        "\n{REMINDER}\n\n借用日语入口显示繁中，安装后原有日语界面将不可选。\n包含开场及 6 段过场繁中字幕，使用日语字幕文件名。\n安装时会备份原文件，成功还原后自动删除备份。\n"
     );
     print!("1 安装    2 还原    3 只读检查    其他键退出\n请选择并回车 > ");
     io::stdout().flush()?;
